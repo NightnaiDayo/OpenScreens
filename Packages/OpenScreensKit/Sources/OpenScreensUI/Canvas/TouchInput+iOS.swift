@@ -332,6 +332,7 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
     private func click(at viewPoint: CGPoint) {
         guard session.canSendInput else { return }
         claimFocus()
+        session.canvasBridge.resetTextInput()
         stopMomentum()
         if isTrackpadMode {
             session.click(.left, at: pointerLocation)
@@ -489,6 +490,7 @@ extension RemoteCanvasView: UIGestureRecognizerDelegate {
     /// Clicks where the pointer already is, for a deck's trackpad.
     func clickAtPointer(_ button: PointerButtons) {
         guard session.canSendInput else { return }
+        session.canvasBridge.resetTextInput()
         session.click(button, at: pointerLocation)
     }
 

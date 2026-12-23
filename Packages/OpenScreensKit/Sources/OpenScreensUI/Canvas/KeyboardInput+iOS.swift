@@ -8,11 +8,260 @@ import UIKit
 //
 // The canvas is always the first responder while a session is live. A
 // hardware keyboard reaches it through the press events below; the on-screen
-// keyboard reaches it through `UIKeyInput`. Whether the on-screen keyboard is
-// visible is controlled by swapping the input view: an empty view keeps focus
-// (so hardware keys keep working) without showing any keys.
+// keyboard reaches it through `UITextInput` (which enables CJK IME composition
+// such as Zhuyin/Pinyin and continuous hold-to-delete repeat). Whether the
+// on-screen keyboard is visible is controlled by swapping the input view: an
+// empty view keeps focus (so hardware keys keep working) without showing any
+// keys.
 
-extension RemoteCanvasView: UIKeyInput, UITextInputTraits {
+final class TextBufferPosition: UITextPosition {
+    let offset: Int
+
+    init(offset: Int) {
+        self.offset = offset
+        super.init()
+    }
+}
+
+final class TextBufferRange: UITextRange {
+    let range: NSRange
+
+    init(range: NSRange) {
+        self.range = range
+        super.init()
+    }
+
+    override var start: UITextPosition { TextBufferPosition(offset: range.location) }
+    override var end: UITextPosition { TextBufferPosition(offset: range.location + range.length) }
+    override var isEmpty: Bool { range.length == 0 }
+}
+
+/// Shared `UITextInput` backing for both the remote canvas and the external-
+/// display typing trackpad.
+final class RemoteTextInputController {
+    private let session: RemoteSession
+    private weak var owner: (UIView & UITextInput)?
+    private var buffer = SoftwareTextInputBuffer()
+
+    var markedTextStyle: [NSAttributedString.Key: Any]?
+    weak var inputDelegate: (any UITextInputDelegate)?
+    let tokenizer: any UITextInputTokenizer
+
+    init(session: RemoteSession, owner: UIView & UITextInput) {
+        self.session = session
+        self.owner = owner
+        self.tokenizer = UITextInputStringTokenizer(textInput: owner)
+    }
+
+    var hasText: Bool { buffer.hasText }
+
+    var beginningOfDocument: UITextPosition {
+        TextBufferPosition(offset: 0)
+    }
+
+    var endOfDocument: UITextPosition {
+        TextBufferPosition(offset: buffer.utf16Length)
+    }
+
+    var selectedTextRange: UITextRange? {
+        get { TextBufferRange(range: buffer.selectedRange) }
+        set {
+            let range = (newValue as? TextBufferRange)?.range
+            buffer.setSelectedRange(range)
+        }
+    }
+
+    var markedTextRange: UITextRange? {
+        buffer.markedRange.map(TextBufferRange.init)
+    }
+
+    func text(in range: UITextRange) -> String? {
+        guard let range = range as? TextBufferRange else { return nil }
+        return buffer.text(in: range.range)
+    }
+
+    func replace(_ range: UITextRange, withText text: String) {
+        session.canvasBridge.activeTextInput = self
+        guard session.canSendInput, let range = range as? TextBufferRange else { return }
+        let actions = buffer.replace(range.range, withText: text)
+        syncMarkedText()
+        perform(actions)
+    }
+
+    func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        session.canvasBridge.activeTextInput = self
+        guard session.canSendInput else { return }
+        let actions = buffer.setMarkedText(markedText, selectedRange: selectedRange)
+        syncMarkedText()
+        perform(actions)
+    }
+
+    func unmarkText() {
+        session.canvasBridge.activeTextInput = self
+        guard session.canSendInput else {
+            _ = buffer.reset()
+            syncMarkedText()
+            return
+        }
+        let actions = buffer.unmarkText()
+        syncMarkedText()
+        perform(actions)
+    }
+
+    func insertText(_ text: String) {
+        session.canvasBridge.activeTextInput = self
+        guard session.canSendInput else { return }
+        // Modifiers latched from the key bar wrap the next character, which
+        // is what turns "c" into ⌘C.
+        let actions = buffer.insertText(text, isShortcut: !session.latchedModifiers.isEmpty)
+        syncMarkedText()
+        perform(actions)
+    }
+
+    func deleteBackward() {
+        session.canvasBridge.activeTextInput = self
+        guard session.canSendInput else { return }
+        let actions = buffer.deleteBackward()
+        syncMarkedText()
+        perform(actions)
+    }
+
+    func textRange(from fromPosition: UITextPosition, to toPosition: UITextPosition) -> UITextRange? {
+        guard let from = fromPosition as? TextBufferPosition,
+              let to = toPosition as? TextBufferPosition else { return nil }
+        let total = buffer.utf16Length
+        let a = max(0, min(from.offset, total))
+        let b = max(0, min(to.offset, total))
+        let lo = min(a, b)
+        let hi = max(a, b)
+        return TextBufferRange(range: NSRange(location: lo, length: hi - lo))
+    }
+
+    func position(from position: UITextPosition, offset: Int) -> UITextPosition? {
+        guard let pos = position as? TextBufferPosition else { return nil }
+        let target = pos.offset + offset
+        guard target >= 0, target <= buffer.utf16Length else { return nil }
+        return TextBufferPosition(offset: target)
+    }
+
+    func position(from position: UITextPosition, in direction: UITextLayoutDirection, offset: Int) -> UITextPosition? {
+        let delta: Int = switch direction {
+        case .left, .up: -offset
+        case .right, .down: offset
+        @unknown default: offset
+        }
+        return self.position(from: position, offset: delta)
+    }
+
+    func compare(_ position: UITextPosition, to other: UITextPosition) -> ComparisonResult {
+        guard let a = position as? TextBufferPosition,
+              let b = other as? TextBufferPosition else { return .orderedSame }
+        if a.offset < b.offset { return .orderedAscending }
+        if a.offset > b.offset { return .orderedDescending }
+        return .orderedSame
+    }
+
+    func offset(from: UITextPosition, to toPosition: UITextPosition) -> Int {
+        guard let a = from as? TextBufferPosition,
+              let b = toPosition as? TextBufferPosition else { return 0 }
+        return b.offset - a.offset
+    }
+
+    func position(within range: UITextRange, farthestIn direction: UITextLayoutDirection) -> UITextPosition? {
+        guard let range = range as? TextBufferRange else { return nil }
+        return switch direction {
+        case .left, .up: range.start
+        case .right, .down: range.end
+        @unknown default: range.end
+        }
+    }
+
+    func characterRange(byExtending position: UITextPosition, in direction: UITextLayoutDirection) -> UITextRange? {
+        guard let pos = position as? TextBufferPosition else { return nil }
+        let total = buffer.utf16Length
+        let clamped = max(0, min(pos.offset, total))
+        return switch direction {
+        case .left, .up: TextBufferRange(range: NSRange(location: 0, length: clamped))
+        case .right, .down: TextBufferRange(range: NSRange(location: clamped, length: total - clamped))
+        @unknown default: TextBufferRange(range: NSRange(location: clamped, length: total - clamped))
+        }
+    }
+
+    func firstRect(for range: UITextRange) -> CGRect {
+        caretRect()
+    }
+
+    func caretRect() -> CGRect {
+        let height = owner?.bounds.height ?? 0
+        return CGRect(x: 16, y: max(0, height - 80), width: 2, height: 22)
+    }
+
+    /// Resets local marked and committed text context when focus or remote
+    /// cursor state changes outside of `UITextInput` callbacks.
+    func reset() {
+        var preview = buffer
+        guard preview.reset() else {
+            syncMarkedText()
+            return
+        }
+        guard let owner else {
+            _ = buffer.reset()
+            syncMarkedText()
+            return
+        }
+        inputDelegate?.textWillChange(owner)
+        inputDelegate?.selectionWillChange(owner)
+        _ = buffer.reset()
+        syncMarkedText()
+        inputDelegate?.selectionDidChange(owner)
+        inputDelegate?.textDidChange(owner)
+    }
+
+    func clearMarkedText() {
+        guard !buffer.markedText.isEmpty else { return }
+        reset()
+    }
+
+    func commitMarkedText() {
+        guard !buffer.markedText.isEmpty else { return }
+        guard let owner else {
+            let actions = buffer.unmarkText()
+            syncMarkedText()
+            perform(actions)
+            return
+        }
+        inputDelegate?.textWillChange(owner)
+        inputDelegate?.selectionWillChange(owner)
+        let actions = buffer.unmarkText()
+        syncMarkedText()
+        inputDelegate?.selectionDidChange(owner)
+        inputDelegate?.textDidChange(owner)
+        perform(actions)
+    }
+
+    private func perform(_ actions: [SoftwareTextInputBuffer.Action]) {
+        guard session.canSendInput else { return }
+        for action in actions {
+            switch action {
+            case .deleteBackward(let count):
+                for _ in 0..<count {
+                    session.tap(.special(.delete))
+                }
+            case .type(let text):
+                session.type(text)
+            }
+        }
+    }
+
+    private func syncMarkedText() {
+        let current = buffer.markedText
+        if session.canvasBridge.markedText != current {
+            session.canvasBridge.markedText = current
+        }
+    }
+}
+
+extension RemoteCanvasView: UITextInput {
 
     public override var canBecomeFirstResponder: Bool { true }
 
@@ -22,6 +271,21 @@ extension RemoteCanvasView: UIKeyInput, UITextInputTraits {
 
     public override var inputAccessoryView: UIView? {
         showsSoftwareKeyboard ? keyboardAccessory : nil
+    }
+
+    @discardableResult
+    public override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted {
+            session.canvasBridge.activeTextInput = textInput
+        }
+        return accepted
+    }
+
+    @discardableResult
+    public override func resignFirstResponder() -> Bool {
+        textInput.reset()
+        return super.resignFirstResponder()
     }
 
     func claimFocus() {
@@ -35,6 +299,9 @@ extension RemoteCanvasView: UIKeyInput, UITextInputTraits {
         showsSoftwareKeyboard = visible
         if visible, keyboardAccessory == nil {
             keyboardAccessory = makeKeyboardAccessory()
+        }
+        if !visible {
+            textInput.reset()
         }
         claimFocus()
         reloadInputViews()
@@ -63,20 +330,131 @@ extension RemoteCanvasView: UIKeyInput, UITextInputTraits {
         return container
     }
 
-    // MARK: On-screen keyboard
+    // MARK: On-screen keyboard (UITextInput + UIKeyInput)
 
-    public var hasText: Bool { true }
+    public var hasText: Bool { textInput.hasText }
 
     public func insertText(_ text: String) {
-        guard session.canSendInput else { return }
-        // Modifiers latched from the key bar wrap the next character, which
-        // is what turns "c" into ⌘C.
-        session.type(text)
+        textInput.insertText(text)
     }
 
     public func deleteBackward() {
-        guard session.canSendInput else { return }
-        session.tap(.special(.delete))
+        textInput.deleteBackward()
+    }
+
+    public var selectedTextRange: UITextRange? {
+        get { textInput.selectedTextRange }
+        set { textInput.selectedTextRange = newValue }
+    }
+
+    public var markedTextRange: UITextRange? {
+        textInput.markedTextRange
+    }
+
+    public var markedTextStyle: [NSAttributedString.Key: Any]? {
+        get { textInput.markedTextStyle }
+        set { textInput.markedTextStyle = newValue }
+    }
+
+    public var beginningOfDocument: UITextPosition {
+        textInput.beginningOfDocument
+    }
+
+    public var endOfDocument: UITextPosition {
+        textInput.endOfDocument
+    }
+
+    public var inputDelegate: (any UITextInputDelegate)? {
+        get { textInput.inputDelegate }
+        set { textInput.inputDelegate = newValue }
+    }
+
+    public var tokenizer: any UITextInputTokenizer {
+        textInput.tokenizer
+    }
+
+    public func text(in range: UITextRange) -> String? {
+        textInput.text(in: range)
+    }
+
+    public func replace(_ range: UITextRange, withText text: String) {
+        textInput.replace(range, withText: text)
+    }
+
+    public func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        textInput.setMarkedText(markedText, selectedRange: selectedRange)
+    }
+
+    public func unmarkText() {
+        textInput.unmarkText()
+    }
+
+    public func textRange(from fromPosition: UITextPosition, to toPosition: UITextPosition) -> UITextRange? {
+        textInput.textRange(from: fromPosition, to: toPosition)
+    }
+
+    public func position(from position: UITextPosition, offset: Int) -> UITextPosition? {
+        textInput.position(from: position, offset: offset)
+    }
+
+    public func position(
+        from position: UITextPosition,
+        in direction: UITextLayoutDirection,
+        offset: Int
+    ) -> UITextPosition? {
+        textInput.position(from: position, in: direction, offset: offset)
+    }
+
+    public func compare(_ position: UITextPosition, to other: UITextPosition) -> ComparisonResult {
+        textInput.compare(position, to: other)
+    }
+
+    public func offset(from: UITextPosition, to toPosition: UITextPosition) -> Int {
+        textInput.offset(from: from, to: toPosition)
+    }
+
+    public func position(within range: UITextRange, farthestIn direction: UITextLayoutDirection) -> UITextPosition? {
+        textInput.position(within: range, farthestIn: direction)
+    }
+
+    public func characterRange(
+        byExtending position: UITextPosition,
+        in direction: UITextLayoutDirection
+    ) -> UITextRange? {
+        textInput.characterRange(byExtending: position, in: direction)
+    }
+
+    public func baseWritingDirection(
+        for position: UITextPosition,
+        in direction: UITextStorageDirection
+    ) -> NSWritingDirection {
+        .natural
+    }
+
+    public func setBaseWritingDirection(_ writingDirection: NSWritingDirection, for range: UITextRange) {}
+
+    public func firstRect(for range: UITextRange) -> CGRect {
+        textInput.firstRect(for: range)
+    }
+
+    public func caretRect(for position: UITextPosition) -> CGRect {
+        textInput.caretRect()
+    }
+
+    public func selectionRects(for range: UITextRange) -> [UITextSelectionRect] {
+        []
+    }
+
+    public func closestPosition(to point: CGPoint) -> UITextPosition? {
+        textInput.endOfDocument
+    }
+
+    public func closestPosition(to point: CGPoint, within range: UITextRange) -> UITextPosition? {
+        range.end
+    }
+
+    public func characterRange(at point: CGPoint) -> UITextRange? {
+        nil
     }
 
     // Remote text fields have their own ideas about correction and
@@ -123,11 +501,15 @@ extension RemoteCanvasView: UIKeyInput, UITextInputTraits {
     }
 
     @objc private func sendToRemote(_ command: UIKeyCommand) {
+        textInput.reset()
         hardwareKeys.tapped(command, for: session)
     }
 
     public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         let unhandled = hardwareKeys.began(presses, for: session)
+        if unhandled.count < presses.count {
+            textInput.reset()
+        }
         if !unhandled.isEmpty {
             super.pressesBegan(unhandled, with: event)
         }
@@ -148,6 +530,7 @@ extension RemoteCanvasView: UIKeyInput, UITextInputTraits {
     }
 
     func releaseAllKeys() {
+        textInput.reset()
         hardwareKeys.releaseAll(for: session)
     }
 }
@@ -301,39 +684,83 @@ struct KeyboardAccessoryBar: View {
     var onHide: (() -> Void)?
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        if !bridge.markedText.isEmpty {
             HStack(spacing: 6) {
-                ModifierKeys(session: session)
-                Divider()
-                    .frame(height: 24)
-                    .padding(.horizontal, 2)
-                ForEach(Self.keys, id: \.self) { key in
-                    RepeatingKeyButton(key: key, session: session)
-                }
-                Menu {
-                    ForEach(1...12, id: \.self) { number in
-                        Button("F\(number)") {
-                            session.tap(.function(number))
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 0) {
+                            Text(bridge.markedText)
+                                .font(.system(size: 18, weight: .medium))
+                                .underline()
+                                .foregroundStyle(Color.primary)
+                            Rectangle()
+                                .fill(Color.accentColor)
+                                .frame(width: 2, height: 20)
+                                .padding(.leading, 1)
+                                .id("markedEnd")
                         }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 38)
                     }
-                } label: {
-                    AccessoryKeyLabel(text: "F1–12")
+                    .background {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(.quaternary)
+                    }
+                    .onChange(of: bridge.markedText) {
+                        proxy.scrollTo("markedEnd", anchor: .trailing)
+                    }
                 }
                 Button {
-                    if let onHide {
-                        onHide()
-                    } else {
-                        bridge.hideKeyboard()
-                    }
+                    bridge.commitMarkedText()
                 } label: {
-                    AccessoryKeyLabel(symbol: "keyboard.chevron.compact.down")
+                    AccessoryKeyLabel(symbol: "return")
                 }
-                .accessibilityLabel("Hide Keyboard")
+                .accessibilityLabel("Commit Composition")
+                Button {
+                    bridge.clearMarkedText()
+                } label: {
+                    AccessoryKeyLabel(symbol: "xmark")
+                }
+                .accessibilityLabel("Clear Composition")
             }
             .padding(.horizontal, 10)
             .frame(height: Self.height)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ModifierKeys(session: session)
+                    Divider()
+                        .frame(height: 24)
+                        .padding(.horizontal, 2)
+                    ForEach(Self.keys, id: \.self) { key in
+                        RepeatingKeyButton(key: key, session: session)
+                    }
+                    Menu {
+                        ForEach(1...12, id: \.self) { number in
+                            Button("F\(number)") {
+                                bridge.resetTextInput()
+                                session.tap(.function(number))
+                            }
+                        }
+                    } label: {
+                        AccessoryKeyLabel(text: "F1–12")
+                    }
+                    Button {
+                        if let onHide {
+                            onHide()
+                        } else {
+                            bridge.hideKeyboard()
+                        }
+                    } label: {
+                        AccessoryKeyLabel(symbol: "keyboard.chevron.compact.down")
+                    }
+                    .accessibilityLabel("Hide Keyboard")
+                }
+                .padding(.horizontal, 10)
+                .frame(height: Self.height)
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         }
-        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
     }
 
     private static let keys: [SpecialKey] = [
@@ -380,6 +807,7 @@ struct RepeatingKeyButton: View {
                 // Recognised: the key is being held. Repeat until released.
             } onPressingChanged: { isPressing in
                 if isPressing {
+                    session.canvasBridge.resetTextInput()
                     session.tap(.special(key))
                     guard key.repeatsWhenHeld else { return }
                     repeatTask = Task {
@@ -397,6 +825,7 @@ struct RepeatingKeyButton: View {
             .accessibilityLabel(key.title)
             .accessibilityAddTraits(.isButton)
             .accessibilityAction {
+                session.canvasBridge.resetTextInput()
                 session.tap(.special(key))
             }
     }

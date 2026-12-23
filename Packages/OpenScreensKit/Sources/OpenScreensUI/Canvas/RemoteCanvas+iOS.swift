@@ -65,6 +65,7 @@ public final class RemoteCanvasView: UIView {
 
     /// What the hardware keyboard has down on the remote computer.
     var hardwareKeys = HardwareKeyPresses()
+    lazy var textInput = RemoteTextInputController(session: session, owner: self)
     var showsSoftwareKeyboard = false
     let emptyInputView = UIView(frame: .zero)
     var keyboardAccessory: UIView?
@@ -671,6 +672,8 @@ public final class CanvasBridge {
     public var deckIsLaptop = false
     /// Whether the on-screen keyboard is up.
     public internal(set) var isKeyboardVisible = false
+    /// Uncommitted IME composition text from the on-screen keyboard (e.g. Zhuyin, Pinyin).
+    public internal(set) var markedText: String = ""
     /// Whether a hardware keyboard is attached.
     public internal(set) var hasHardwareKeyboard = false
     /// Whether a foldable device is being held half open like a laptop,
@@ -693,11 +696,27 @@ public final class CanvasBridge {
     public var isDeckVisible = false
 
     @ObservationIgnored weak var canvas: RemoteCanvasView?
+    @ObservationIgnored weak var activeTextInput: RemoteTextInputController?
 
     public init() {}
 
     func attach(_ canvas: RemoteCanvasView) {
         self.canvas = canvas
+    }
+
+    func resetTextInput() {
+        activeTextInput?.reset()
+        if activeTextInput !== canvas?.textInput {
+            canvas?.textInput.reset()
+        }
+    }
+
+    func clearMarkedText() {
+        (activeTextInput ?? canvas?.textInput)?.clearMarkedText()
+    }
+
+    func commitMarkedText() {
+        (activeTextInput ?? canvas?.textInput)?.commitMarkedText()
     }
 
     public func showKeyboard() {

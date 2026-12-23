@@ -916,7 +916,7 @@ private struct TypingTrackpad: UIViewRepresentable {
 /// arrows above the keys as on the phone's own screen. A keyboard paired
 /// with the phone types here too, for as long as the trackpad is on the
 /// screen, whether or not the phone's own keyboard is up.
-final class TypingTrackpadView: UIView, UIKeyInput {
+final class TypingTrackpadView: UIView, UITextInput {
     private let session: RemoteSession
     /// Told when the keyboard goes away by itself, to keep the button that
     /// brings it out in step.
@@ -928,6 +928,7 @@ final class TypingTrackpadView: UIView, UIKeyInput {
     private var showsSoftwareKeyboard = false
     private let emptyInputView = UIView(frame: .zero)
     private var hardwareKeys = HardwareKeyPresses()
+    private lazy var textInput = RemoteTextInputController(session: session, owner: self)
 
     init(session: RemoteSession) {
         self.session = session
@@ -960,8 +961,18 @@ final class TypingTrackpadView: UIView, UIKeyInput {
         if window != nil {
             becomeFirstResponder()
         } else {
+            textInput.reset()
             hardwareKeys.releaseAll(for: session)
         }
+    }
+
+    @discardableResult
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted {
+            session.canvasBridge.activeTextInput = textInput
+        }
+        return accepted
     }
 
     func setSoftwareKeyboardVisible(_ visible: Bool) {
@@ -970,6 +981,9 @@ final class TypingTrackpadView: UIView, UIKeyInput {
         }
         guard visible != showsSoftwareKeyboard else { return }
         showsSoftwareKeyboard = visible
+        if !visible {
+            textInput.reset()
+        }
         reloadInputViews()
     }
 
@@ -984,6 +998,7 @@ final class TypingTrackpadView: UIView, UIKeyInput {
 
     @discardableResult
     override func resignFirstResponder() -> Bool {
+        textInput.reset()
         let resigned = super.resignFirstResponder()
         if resigned {
             hardwareKeys.releaseAll(for: session)
@@ -1004,11 +1019,15 @@ final class TypingTrackpadView: UIView, UIKeyInput {
     }
 
     @objc private func sendToRemote(_ command: UIKeyCommand) {
+        textInput.reset()
         hardwareKeys.tapped(command, for: session)
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         let unhandled = hardwareKeys.began(presses, for: session)
+        if unhandled.count < presses.count {
+            textInput.reset()
+        }
         if !unhandled.isEmpty {
             super.pressesBegan(unhandled, with: event)
         }
@@ -1028,20 +1047,131 @@ final class TypingTrackpadView: UIView, UIKeyInput {
         }
     }
 
-    // MARK: Typing
+    // MARK: Typing (UITextInput + UIKeyInput)
 
-    var hasText: Bool { true }
+    var hasText: Bool { textInput.hasText }
 
     func insertText(_ text: String) {
-        guard session.canSendInput else { return }
-        // Modifiers latched from the row above the keys wrap the next
-        // character, which is what turns "c" into ⌘C.
-        session.type(text)
+        textInput.insertText(text)
     }
 
     func deleteBackward() {
-        guard session.canSendInput else { return }
-        session.tap(.special(.delete))
+        textInput.deleteBackward()
+    }
+
+    var selectedTextRange: UITextRange? {
+        get { textInput.selectedTextRange }
+        set { textInput.selectedTextRange = newValue }
+    }
+
+    var markedTextRange: UITextRange? {
+        textInput.markedTextRange
+    }
+
+    var markedTextStyle: [NSAttributedString.Key: Any]? {
+        get { textInput.markedTextStyle }
+        set { textInput.markedTextStyle = newValue }
+    }
+
+    var beginningOfDocument: UITextPosition {
+        textInput.beginningOfDocument
+    }
+
+    var endOfDocument: UITextPosition {
+        textInput.endOfDocument
+    }
+
+    var inputDelegate: (any UITextInputDelegate)? {
+        get { textInput.inputDelegate }
+        set { textInput.inputDelegate = newValue }
+    }
+
+    var tokenizer: any UITextInputTokenizer {
+        textInput.tokenizer
+    }
+
+    func text(in range: UITextRange) -> String? {
+        textInput.text(in: range)
+    }
+
+    func replace(_ range: UITextRange, withText text: String) {
+        textInput.replace(range, withText: text)
+    }
+
+    func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        textInput.setMarkedText(markedText, selectedRange: selectedRange)
+    }
+
+    func unmarkText() {
+        textInput.unmarkText()
+    }
+
+    func textRange(from fromPosition: UITextPosition, to toPosition: UITextPosition) -> UITextRange? {
+        textInput.textRange(from: fromPosition, to: toPosition)
+    }
+
+    func position(from position: UITextPosition, offset: Int) -> UITextPosition? {
+        textInput.position(from: position, offset: offset)
+    }
+
+    func position(
+        from position: UITextPosition,
+        in direction: UITextLayoutDirection,
+        offset: Int
+    ) -> UITextPosition? {
+        textInput.position(from: position, in: direction, offset: offset)
+    }
+
+    func compare(_ position: UITextPosition, to other: UITextPosition) -> ComparisonResult {
+        textInput.compare(position, to: other)
+    }
+
+    func offset(from: UITextPosition, to toPosition: UITextPosition) -> Int {
+        textInput.offset(from: from, to: toPosition)
+    }
+
+    func position(within range: UITextRange, farthestIn direction: UITextLayoutDirection) -> UITextPosition? {
+        textInput.position(within: range, farthestIn: direction)
+    }
+
+    func characterRange(
+        byExtending position: UITextPosition,
+        in direction: UITextLayoutDirection
+    ) -> UITextRange? {
+        textInput.characterRange(byExtending: position, in: direction)
+    }
+
+    func baseWritingDirection(
+        for position: UITextPosition,
+        in direction: UITextStorageDirection
+    ) -> NSWritingDirection {
+        .natural
+    }
+
+    func setBaseWritingDirection(_ writingDirection: NSWritingDirection, for range: UITextRange) {}
+
+    func firstRect(for range: UITextRange) -> CGRect {
+        textInput.firstRect(for: range)
+    }
+
+    func caretRect(for position: UITextPosition) -> CGRect {
+        textInput.caretRect()
+    }
+
+    func selectionRects(for range: UITextRange) -> [UITextSelectionRect] {
+        []
+    }
+
+    func closestPosition(to point: CGPoint) -> UITextPosition? {
+        textInput.endOfDocument
+    }
+
+    func closestPosition(to point: CGPoint, within range: UITextRange) -> UITextPosition? {
+        range.end
+    }
+
+    func characterRange(at point: CGPoint) -> UITextRange? {
+        nil
     }
 
     // The remote computer has its own ideas about correction and
